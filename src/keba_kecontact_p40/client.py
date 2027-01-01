@@ -109,7 +109,9 @@ class KebaP40Client:
         # True: as the session is set up. No request follows a redirect: it could lead
         # to plain HTTP, where no certificate is shown.
         self._ssl: aiohttp.Fingerprint | bool = (
-            aiohttp.Fingerprint(bytes.fromhex(fingerprint)) if fingerprint else True
+            True
+            if fingerprint is None  # "" is a pin that nothing matches, not no pin
+            else aiohttp.Fingerprint(bytes.fromhex(fingerprint))
         )
         self._access_token: str | None = None
         self._refresh_token: str | None = None
@@ -150,6 +152,7 @@ class KebaP40Client:
                     headers=headers,
                     ssl=self._ssl,
                     allow_redirects=False,
+                    raise_for_status=False,  # the status is read here, also of an error
                 ) as response:
                     if response.status not in _OK:
                         return response.status, None
@@ -179,8 +182,12 @@ class KebaP40Client:
         *,
         json: Any = None,
         params: Mapping[str, str] | None = None,
+        command: bool = False,
     ) -> tuple[int, Any]:
-        """An authenticated request: 200, 201 or 202 with its body, or 204 with None."""
+        """An authenticated request: 200, 201 or 202 with its body, or 204 with None.
+
+        For a command, a client error is the wallbox's no to it (400, 404, 409).
+        """
         if not self._access_token:
             await self._renew_token(None)
         token = self._access_token
@@ -193,6 +200,8 @@ class KebaP40Client:
             status, data = await self._fetch(
                 method, path, json=json, params=params, token=self._access_token
             )
+        if command and 400 <= status < 500 and status not in (401, 403):
+            raise KebaP40RejectedError(f"{method} {path} refused: HTTP {status}")
         if status != 204 and status not in _OK:
             raise KebaP40Error(f"{method} {path} failed: HTTP {status}")
         return status, data
@@ -237,7 +246,9 @@ class KebaP40Client:
         Commands answer {"acceptStatus": "ACCEPTED" | "REJECTED" | ...}. Some answer
         with the wallbox itself instead: with `serial`, its record counts as the yes.
         """
-        result = await self._request(method, path, json=json, params=params)
+        _, result = await self._request_status(
+            method, path, json=json, params=params, command=True
+        )
         if isinstance(result, dict):
             if "acceptStatus" in result:
                 if result["acceptStatus"] == "ACCEPTED":
@@ -257,16 +268,14 @@ class KebaP40Client:
         (it cannot be reached, its rate limit answers 503) is no verdict on the password
         and raises KebaP40ConnectionError or KebaP40Error; a token in use stays in use.
         """
-        if password is not None:
-            self._password = password
-        if username is not None:
-            self._username = username
-        if self._password is None:
+        username = self._username if username is None else username
+        password = self._password if password is None else password
+        if password is None:
             raise KebaP40AuthError("No password to log in with")
         status, data = await self._fetch(
             "POST",
             "/v2/jwt/login",
-            json={"username": self._username, "password": self._password},
+            json={"username": username, "password": password},
         )
         # 401 is the wallbox's documented answer to a wrong password
         if status == 401:
@@ -282,20 +291,38 @@ class KebaP40Client:
             )
         self._access_token = token
         self._refresh_token = data.get("refreshToken")
+        # kept once they worked: the tokens in use are never those of other credentials
+        self._username, self._password = username, password
 
     async def logout(self) -> None:
         """Revoke our tokens on the wallbox, as the KEBA app does. Never raises."""
-        if self._refresh_token:
+        # After a renewal that is under way: its new token would undo the logout
+        async with self._token_lock:
+            access, refresh = self._access_token, self._refresh_token
+            self._access_token = self._refresh_token = None
+            if not access or not refresh:
+                return
+            body = {"refreshToken": refresh}
             try:
                 async with asyncio.timeout(10):
-                    await self._request(
-                        "POST",
-                        "/v2/jwt/logout",
-                        json={"refreshToken": self._refresh_token},
+                    status, _ = await self._fetch(
+                        "POST", "/v2/jwt/logout", json=body, token=access
                     )
-            except (TimeoutError, KebaP40Error) as err:
+                    if status != 401:
+                        return
+                    # The access token ran out. A new one by the refresh token only:
+                    # a login would leave a new pair of tokens that nobody revokes
+                    status, data = await self._fetch(
+                        "POST", "/v2/jwt/refresh", token=refresh
+                    )
+                    access = data.get("accessToken") if isinstance(data, dict) else None
+                    if status == 200 and isinstance(access, str) and access:
+                        await self._fetch(
+                            "POST", "/v2/jwt/logout", json=body, token=access
+                        )
+            # RuntimeError: the caller closed the session first
+            except (TimeoutError, KebaP40Error, RuntimeError) as err:
                 _LOGGER.debug("Logout from the P40 at %s failed: %r", self._host, err)
-        self._access_token = self._refresh_token = None
 
     async def close(self) -> None:
         """Log out. The session is the caller's and stays open."""
@@ -382,28 +409,30 @@ class KebaP40Client:
         """Return all wallboxes the host lists: itself, and those it manages."""
         data = await self._request("GET", "/v2/wallboxes")
         # A dict with the list under "wallboxes", or the list itself
-        listed = data.get("wallboxes") if isinstance(data, dict) else data
-        if not isinstance(listed, list):
+        listed = data.get("wallboxes", []) if isinstance(data, dict) else data
+        # All of it or nothing: a list read in part could make one wallbox look alone
+        if not isinstance(listed, list) or not all(isinstance(w, dict) for w in listed):
             raise KebaP40Error("Expected a list of wallboxes from /v2/wallboxes")
-        return [Wallbox.from_api(item) for item in listed if isinstance(item, dict)]
+        return [Wallbox.from_api(item) for item in listed]
 
-    async def get_own_wallbox(self, serial: str | None = None) -> Wallbox | None:
+    async def get_own_wallbox(self) -> Wallbox | None:
         """The host's own wallbox from its list, never a guess: commands go to it.
 
-        The one with `serial`, or the only one while no serial number is known. None
-        when the list does not settle which one it is.
+        The one with the serial number the host reports without a login, or the only
+        one if it reports none. None when the list does not settle which one it is.
         """
+        serial = await self.reported_serial()
         wallboxes = await self.get_wallboxes()
-        if not serial:  # not known from elsewhere: only a lone wallbox can be it
+        if not serial:  # only a lone wallbox can be it
             return wallboxes[0] if len(wallboxes) == 1 else None
         return next((w for w in wallboxes if w.serial_number == serial), None)
 
     async def get_wallbox(self, serial: str) -> Wallbox:
         """Return a single wallbox by serial number."""
         data = await self._request_json("GET", f"/v2/wallboxes/{serial}")
-        if "state" not in data:  # not an answer to show as a wallbox
-            raise KebaP40Error(f"The answer for wallbox {serial} names no state")
-        return Wallbox.from_api(data, serial)
+        if "serialNumber" not in data:  # an answer, but no wallbox to show
+            raise KebaP40Error(f"The answer for wallbox {serial} is no wallbox")
+        return Wallbox.from_api(data)
 
     async def get_device_info(self) -> DeviceInfo:
         """What the wallbox says about itself: serial number, model, versions.
@@ -412,10 +441,9 @@ class KebaP40Client:
         request that needs the login. Raises KebaP40Error when the host does not list
         its own wallbox: that is no usable connection.
         """
-        serial = await self.reported_serial()
         version = await self.api_version()
-        own = await self.get_own_wallbox(serial)
-        serial = serial or (own.serial_number if own else None)
+        own = await self.get_own_wallbox()  # asks for the reported serial number
+        serial = self._serial or (own.serial_number if own else None)
         if own is None or not serial:
             raise KebaP40Error(f"The P40 at {self._host} does not list its own wallbox")
         return DeviceInfo(
@@ -461,9 +489,10 @@ class KebaP40Client:
         data = await self._request("GET", "/v2/sessions", params=params)
         # A dict with the list under "sessions", or the list itself
         listed = data.get("sessions", []) if isinstance(data, dict) else data
-        if not isinstance(listed, list):
-            return []
-        return [Session.from_api(item) for item in listed if isinstance(item, dict)]
+        # An answer that cannot be read is not "no sessions"
+        if not isinstance(listed, list) or not all(isinstance(s, dict) for s in listed):
+            raise KebaP40Error("Expected a list of sessions from /v2/sessions")
+        return [Session.from_api(item) for item in listed]
 
     async def package_version(self) -> str | None:
         """The installed software package, e.g. "1.5.4"; None when it names none.

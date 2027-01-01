@@ -78,6 +78,25 @@ async def test_login_takes_the_password_later(session: aiohttp.ClientSession) ->
     assert body == {"username": "installer", "password": "later"}
 
 
+async def test_credentials_that_fail_are_not_kept(
+    session: aiohttp.ClientSession,
+) -> None:
+    """The tokens in use must not come to belong to other credentials."""
+    url = f"{BASE}/v2/wallboxes"
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.post(LOGIN, status=401)
+        with pytest.raises(KebaP40AuthError):
+            await client.login("wrong", username="other")
+        mock.get(url, status=401)
+        mock.post(REFRESH, status=401)
+        mock.post(LOGIN, payload={"accessToken": "t2"})
+        mock.get(url, payload=[])
+        await client.get_wallboxes()
+        body = _sent(mock, "POST", LOGIN)[2].kwargs["json"]
+    assert body == {"username": "admin", "password": "pw"}
+
+
 async def test_login_bad_credentials_raises_auth(
     session: aiohttp.ClientSession,
 ) -> None:
@@ -197,8 +216,12 @@ async def test_a_second_401_is_an_error(session: aiohttp.ClientSession) -> None:
         mock.get(f"{BASE}/v2/wallboxes", status=401)
         mock.post(REFRESH, payload={"accessToken": "t2"})
         mock.get(f"{BASE}/v2/wallboxes", status=401)
-        with pytest.raises(KebaP40Error):
+        mock.post(REFRESH, payload={"accessToken": "t3"})
+        mock.get(f"{BASE}/v2/wallboxes", payload=[])
+        with pytest.raises(KebaP40Error, match="HTTP 401"):
             await client.get_wallboxes()
+        assert len(_sent(mock, "GET", f"{BASE}/v2/wallboxes")) == 2  # one retry
+        assert len(_sent(mock, "POST", REFRESH)) == 1
 
 
 async def test_logout_revokes_the_tokens_and_never_raises(
@@ -209,9 +232,67 @@ async def test_logout_revokes_the_tokens_and_never_raises(
         client = await _logged_in(session, mock)
         mock.post(url, status=500)
         await client.close()
-        body = _sent(mock, "POST", url)[0].kwargs["json"]
-    assert body == {"refreshToken": "r"}
+        (call,) = _sent(mock, "POST", url)
+    assert call.kwargs["json"] == {"refreshToken": "r"}
+    assert call.kwargs["headers"] == {"Authorization": "Bearer t"}
     assert not client.logged_in
+    assert not session.closed  # the caller's
+
+
+async def test_logout_with_an_expired_token_refreshes_and_never_logs_in(
+    session: aiohttp.ClientSession,
+) -> None:
+    """A login here would leave a new pair of tokens that nobody revokes."""
+    url = f"{BASE}/v2/jwt/logout"
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.post(url, status=401)
+        mock.post(REFRESH, payload={"accessToken": "t2"})
+        mock.post(url, payload=ACCEPTED)
+        await client.logout()
+        second = _sent(mock, "POST", url)[1]
+        assert second.kwargs["headers"] == {"Authorization": "Bearer t2"}
+        assert second.kwargs["json"] == {"refreshToken": "r"}
+
+        client = await _logged_in(session, mock)
+        mock.post(url, status=401)
+        mock.post(REFRESH, status=401)  # both ran out: nothing left to revoke
+        await client.logout()
+        assert len(_sent(mock, "POST", LOGIN)) == 2  # the two of _logged_in
+    assert not client.logged_in
+
+
+async def test_logout_after_the_session_was_closed() -> None:
+    async with aiohttp.ClientSession() as session:
+        with aioresponses() as mock:
+            client = await _logged_in(session, mock)
+    await client.close()  # aiohttp raises RuntimeError on a closed session
+    assert not client.logged_in
+
+
+async def test_a_renewal_under_way_does_not_undo_the_logout(
+    session: aiohttp.ClientSession,
+) -> None:
+    refreshing = asyncio.Event()
+
+    async def refresh_later(url: URL, **kwargs: Any) -> None:
+        refreshing.set()
+        await asyncio.sleep(0.01)
+
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.get(f"{BASE}/v2/wallboxes", status=401)
+        mock.post(REFRESH, payload={"accessToken": "t2"}, callback=refresh_later)
+        mock.get(f"{BASE}/v2/wallboxes", status=401)  # t2 was revoked meanwhile
+        mock.post(f"{BASE}/v2/jwt/logout", payload=ACCEPTED)
+        reading = asyncio.create_task(client.get_wallboxes())
+        await refreshing.wait()
+        await client.close()
+        assert not client.logged_in
+        with pytest.raises(KebaP40Error):
+            await reading
+        (logout,) = _sent(mock, "POST", f"{BASE}/v2/jwt/logout")
+    assert logout.kwargs["headers"] == {"Authorization": "Bearer t2"}  # the new one
 
 
 # ----- the certificate, and what an error may say -----
@@ -243,6 +324,8 @@ async def test_no_request_follows_a_redirect(session: aiohttp.ClientSession) -> 
             await client.get_wallboxes()
         calls = [call for calls in mock.requests.values() for call in calls]
     assert all(call.kwargs["allow_redirects"] is False for call in calls)
+    # a session set up to raise for an HTTP error must not take the status away
+    assert all(call.kwargs["raise_for_status"] is False for call in calls)
     assert all(call.kwargs["ssl"] is True for call in calls)  # as the session says
 
 
@@ -264,20 +347,42 @@ async def test_a_pinned_client_checks_every_request(
         assert call.kwargs["ssl"].fingerprint == bytes.fromhex(fingerprint)
 
 
-@pytest.mark.parametrize(
-    "call", ["login", "reported_serial", "api_version", "is_p40", "get_wallboxes"]
-)
+def test_an_empty_pin_is_not_no_pin(session: aiohttp.ClientSession) -> None:
+    with pytest.raises(ValueError):
+        KebaP40Client("host", "pw", session=session, fingerprint="")
+
+
+@pytest.mark.parametrize("call", ["login", "reported_serial", "api_version", "is_p40"])
 async def test_another_certificate_raises(
     session: aiohttp.ClientSession, call: str
 ) -> None:
     other = aiohttp.ServerFingerprintMismatch(b"a", b"b", "host", 8443)
     client = KebaP40Client("host", "pw", session=session, fingerprint="ab" * 32)
     with aioresponses() as mock:
-        for path in ("/v2/jwt/login", "/serialnumber", "/version", "/v2/wallboxes"):
+        for path in ("/v2/jwt/login", "/serialnumber", "/version"):
             mock.post(f"{BASE}{path}", exception=other)
             mock.get(f"{BASE}{path}", exception=other)
         with pytest.raises(KebaP40CertificateError):
             await getattr(client, call)()
+
+
+async def test_another_certificate_raises_while_logged_in(
+    session: aiohttp.ClientSession,
+) -> None:
+    other = aiohttp.ServerFingerprintMismatch(b"a", b"b", "host", 8443)
+    url = f"{BASE}/v2/wallboxes/S1/stop-charging"
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock, fingerprint="ab" * 32)
+        mock.get(f"{BASE}/v2/wallboxes", exception=other)
+        mock.post(url, exception=other)
+        mock.get(f"{BASE}/v2/configs/network", exception=other)
+        with pytest.raises(KebaP40CertificateError):
+            await client.get_wallboxes()
+        with pytest.raises(KebaP40CertificateError):
+            await client.stop_charging("S1")
+        with pytest.raises(KebaP40CertificateError):  # also where a failure is quiet
+            await client._optional("/v2/configs/network")
+        assert len(_sent(mock, "POST", LOGIN)) == 1
 
 
 async def test_an_error_does_not_quote_the_rfid_token(
@@ -415,9 +520,15 @@ async def test_get_wallboxes(session: aiohttp.ClientSession, wrapped: bool) -> N
 async def test_get_wallboxes_needs_a_list(session: aiohttp.ClientSession) -> None:
     with aioresponses() as mock:
         client = await _logged_in(session, mock)
-        mock.get(f"{BASE}/v2/wallboxes", payload={"error": "busy"})
+        mock.get(f"{BASE}/v2/wallboxes", payload={"wallboxes": "busy"})
+        # read in part, the one left could look like the only one
+        mock.get(f"{BASE}/v2/wallboxes", payload=[None, {"serialNumber": "S1"}])
+        mock.get(f"{BASE}/v2/wallboxes", payload={})
         with pytest.raises(KebaP40Error):
             await client.get_wallboxes()
+        with pytest.raises(KebaP40Error):
+            await client.get_own_wallbox()
+        assert await client.get_wallboxes() == []  # an empty list may be left out
 
 
 @pytest.mark.parametrize(
@@ -425,6 +536,7 @@ async def test_get_wallboxes_needs_a_list(session: aiohttp.ClientSession) -> Non
     [
         (["S1", "S2"], "S2", "S2"),
         (["S1", "S2"], "S3", None),  # none of them: commands must not go to a guess
+        (["S1"], "S3", None),  # the only one, but another wallbox
         (["S1"], None, "S1"),
         (["S1", "S2"], None, None),
         ([], None, None),
@@ -436,12 +548,17 @@ async def test_get_own_wallbox(
     serial: str | None,
     expected: str | None,
 ) -> None:
+    """The one the host says it is; the only one if the host does not say."""
     with aioresponses() as mock:
         client = await _logged_in(session, mock)
+        if serial:
+            mock.get(f"{BASE}/serialnumber", body=serial)
+        else:
+            mock.get(f"{BASE}/serialnumber", status=500)
         mock.get(
             f"{BASE}/v2/wallboxes", payload=[{"serialNumber": name} for name in listed]
         )
-        own = await client.get_own_wallbox(serial)
+        own = await client.get_own_wallbox()
     assert (own.serial_number if own else None) == expected
 
 
@@ -450,18 +567,24 @@ async def test_get_wallbox(session: aiohttp.ClientSession) -> None:
         client = await _logged_in(session, mock)
         mock.get(
             f"{BASE}/v2/wallboxes/S1",
-            payload={"state": "A_NEW_STATE", "x11active": True},
+            payload={"serialNumber": "S1", "state": "NEW_STATE", "x11active": True},
         )
+        mock.get(f"{BASE}/v2/wallboxes/S1", payload={"serialNumber": "S1"})
         wb = await client.get_wallbox("S1")
-    assert wb.serial_number == "S1"  # the one asked for
-    assert (wb.state, wb.raw_state) == (None, "A_NEW_STATE")
+        stateless = await client.get_wallbox("S1")
+    assert wb.serial_number == "S1"
+    assert (wb.state, wb.raw_state) == (None, "NEW_STATE")
     assert wb.x11_active is True
+    assert (stateless.state, stateless.raw_state) == (None, None)  # it may leave it out
 
 
-async def test_get_wallbox_needs_a_state(session: aiohttp.ClientSession) -> None:
+async def test_get_wallbox_needs_a_wallbox(session: aiohttp.ClientSession) -> None:
     with aioresponses() as mock:
         client = await _logged_in(session, mock)
         mock.get(f"{BASE}/v2/wallboxes/S1", payload={"message": "try later"})
+        mock.get(f"{BASE}/v2/wallboxes/S1", payload=["S1"])
+        with pytest.raises(KebaP40Error):
+            await client.get_wallbox("S1")
         with pytest.raises(KebaP40Error):
             await client.get_wallbox("S1")
 
@@ -514,6 +637,7 @@ async def test_get_device_info_with_what_an_old_wallbox_says(
         mock.get(f"{BASE}/v2/configs/system/device_info", status=500)
         mock.get(f"{BASE}/v2/configs/network", status=404)
         info = await client.get_device_info()
+        assert len(_sent(mock, "GET", f"{BASE}/serialnumber")) == 1
     assert info.serial_number == "21900042"
     assert (info.model, info.api_version) == ("KEBA P40", None)
     assert (info.hw_version, info.mac_addresses) == (None, ())
@@ -552,12 +676,16 @@ async def test_get_sessions(session: aiohttp.ClientSession) -> None:
             "&orderDir=DESC&orderField=SESSION_START_DATE",
             payload={"sessions": [{"id": 7, "status": "CLOSED", "tokenId": "04AB"}]},
         )
-        mock.get(
-            f"{url}?limit=10&orderDir=DESC&orderField=SESSION_START_DATE",
-            payload={"sessions": "none"},
-        )
+        every = f"{url}?limit=10&orderDir=DESC&orderField=SESSION_START_DATE"
+        mock.get(every, payload={})  # an empty list may be left out
+        mock.get(every, payload={"sessions": "none"})
+        mock.get(every, payload=[{"id": 7}, None])
+        mock.get(every, payload="busy")
         sessions = await client.get_sessions("S1", limit=5)
         assert await client.get_sessions() == []
+        for _ in range(3):  # an answer that cannot be read is not "no sessions"
+            with pytest.raises(KebaP40Error):
+                await client.get_sessions()
     assert [(s.id, s.status, s.token_id) for s in sessions] == [(7, "CLOSED", "04AB")]
 
 
@@ -604,8 +732,8 @@ async def test_request_update_sends_what_the_app_sends(
         "signature": "sig",
         "retries": 3,
         "description": None,
-        "downloadDate": "2027-01-01T00:00:00Z",  # left out: it starts at once
-        "installDate": "2027-01-02T00:00:00Z",
+        "retrieveDate": 1798780880488,  # left out: it starts at once
+        "installDate": 1798780880488,
     }
     with aioresponses() as mock:
         client = await _logged_in(session, mock)
@@ -663,6 +791,25 @@ async def test_anything_but_a_yes_is_a_refusal(
         mock.post(f"{BASE}/v2/wallboxes/S1/stop-charging", payload=answer)
         with pytest.raises(KebaP40RejectedError):
             await client.stop_charging("S1")
+
+
+@pytest.mark.parametrize(
+    ("status", "refused"),
+    [(400, True), (404, True), (409, True), (403, False), (500, False), (503, False)],
+)
+async def test_a_client_error_is_the_wallboxs_no_to_a_command(
+    session: aiohttp.ClientSession, status: int, refused: bool
+) -> None:
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.post(f"{BASE}/v2/wallboxes/S1/unlock", status=status, payload=REJECTED)
+        mock.get(f"{BASE}/v2/wallboxes", status=status)
+        with pytest.raises(KebaP40Error) as raised:
+            await client.unlock("S1")
+        assert isinstance(raised.value, KebaP40RejectedError) is refused
+        with pytest.raises(KebaP40Error) as raised:  # a read is not refused: it failed
+            await client.get_wallboxes()
+        assert not isinstance(raised.value, KebaP40RejectedError)
 
 
 async def test_a_wallbox_record_is_no_yes_to_other_commands(

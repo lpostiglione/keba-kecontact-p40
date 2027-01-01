@@ -81,6 +81,47 @@ def test_wallbox_meter_without_lines() -> None:
     assert wb.meter.energy_mwh is None
 
 
+def test_what_is_no_reading_is_left_out() -> None:
+    line = {"socketPhase": "L1", "current": 16000, "voltage": 230}
+    wb = Wallbox.from_api({"serialNumber": "S1", "meter": {"lines": [None, line]}})
+    assert wb.meter is not None
+    assert [entry.phase for entry in wb.meter.lines] == ["L1"]
+    assert Wallbox.from_api({"serialNumber": "S1", "meter": "broken"}).meter is None
+
+
+def test_what_the_wallbox_leaves_out_is_unknown() -> None:
+    wb = Wallbox.from_api({"serialNumber": "S1"})
+    # not "off", not an empty text, and not three phases: a power is reckoned from it
+    assert (wb.vehicle_plugged, wb.session_active, wb.x11_active) == (None,) * 3
+    assert (wb.phase_used, wb.model, wb.max_phases) == (None,) * 3
+
+
+def test_wallbox_is_built_as_in_0_1_0() -> None:
+    """raw_state came after the fields that 0.1.0 had, with a default."""
+    wb = Wallbox(
+        "S1",
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        WallboxState.IDLE,
+        True,
+        False,
+        16000,
+        3,
+        None,
+        False,
+        False,
+        True,
+        None,
+        None,
+    )
+    assert (wb.state, wb.vehicle_plugged, wb.raw_state) == ("IDLE", True, None)
+
+
 def test_loadmanagement_reads_numbers_sent_as_text() -> None:
     """A wallbox answers {"key": "max_available_current", "value": "16000"}."""
     lm = LoadManagement.from_api(
@@ -119,7 +160,10 @@ def test_session_from_api() -> None:
     assert session.end_date_ms == 1798765200000
     assert session.energy_consumed_mwh == 11000000
     assert session.termination_reason == "EV_DISCONNECTED"
-    assert Session.from_api({}).id is None  # an open one has no end yet
+    still_open = Session.from_api({"id": 8, "status": "PWM_CHARGING"})
+    assert (still_open.id, still_open.end_date_ms) == (8, None)
+    empty = Session.from_api({})  # not session 0 with 0 Wh
+    assert (empty.id, empty.energy_consumed_mwh, empty.start_date_ms) == (None,) * 3
 
 
 def test_network_macs() -> None:

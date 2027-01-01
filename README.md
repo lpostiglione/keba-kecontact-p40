@@ -13,8 +13,9 @@ from keba_kecontact_p40 import KebaP40Client, certificate_fingerprint
 async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as session:
     # Optional: talk only to the host that shows the certificate seen now
     fingerprint = await certificate_fingerprint("192.0.2.50")
-    client = KebaP40Client("192.0.2.50", "my-password", session=session,
-                           fingerprint=fingerprint)
+    client = KebaP40Client(
+        "192.0.2.50", "my-password", session=session, fingerprint=fingerprint
+    )
 
     info = await client.get_device_info()
     print(info.model_name, info.serial_number, await client.package_version())
@@ -53,7 +54,7 @@ Every method raises a `KebaP40Error` when it fails:
 | `KebaP40ConnectionError` | the wallbox cannot be reached, or does not answer in time |
 | `KebaP40AuthError` | it rejects the password (HTTP 401 to the login, nothing else) |
 | `KebaP40CertificateError` | it shows another certificate than the pinned one; nothing was sent (a subclass of the auth error) |
-| `KebaP40RejectedError` | it answers a command with anything but an explicit yes |
+| `KebaP40RejectedError` | it answers a command with anything but an explicit yes, or with a client error (HTTP 400, 404, 409) |
 | `KebaP40Error` | anything else: an HTTP error, an answer that cannot be read |
 
 Two reads return `None` instead, because a P40 may simply not say: `reported_serial`
@@ -72,3 +73,4 @@ carry an RFID token or the login tokens.
   `KebaP40AuthError`.
 - `Wallbox` gained `raw_state` and the switch contacts, `LoadManagement` the nominal
   voltage, and reads numbers the wallbox sends as text.
+- `GET /v2/configs/lmgmt/` is asked with the trailing slash the wallbox's API lists.

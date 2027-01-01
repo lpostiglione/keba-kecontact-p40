@@ -75,7 +75,11 @@ class Meter:
             phases_supported=data.get("phasesSupported"),
             current_offered_ma=data.get("currentOffered"),
             temperature_centi_c=data.get("temperature"),
-            lines=tuple(MeterLine.from_api(line) for line in data.get("lines") or []),
+            lines=tuple(
+                MeterLine.from_api(line)
+                for line in data.get("lines") or []
+                if isinstance(line, dict)
+            ),
         )
 
 
@@ -92,8 +96,6 @@ class Wallbox:
     firmware_version_safety: str | None
     ip_address: str | None
     state: WallboxState | None
-    # as the wallbox sent it: also a state this library does not know
-    raw_state: str | None
     vehicle_plugged: bool | None
     session_active: bool | None
     max_current_ma: int | None
@@ -108,15 +110,16 @@ class Wallbox:
     x2_active: bool | None = None
     x11_active: bool | None = None
     x12_active: bool | None = None
+    # The state as the wallbox sent it: also one this library does not know
+    raw_state: str | None = None
 
     @classmethod
-    def from_api(cls, data: dict[str, Any], serial: str | None = None) -> Wallbox:
-        """Parse a wallbox record; `serial` is used if the record names none."""
+    def from_api(cls, data: dict[str, Any]) -> Wallbox:
         meter = data.get("meter")
         error_code = data.get("errorCode")
         raw_state = data.get("state")
         return cls(
-            serial_number=str(data.get("serialNumber") or serial or ""),
+            serial_number=str(data.get("serialNumber") or ""),
             number=data.get("number"),
             model=data.get("model"),
             alias=data.get("alias"),
@@ -125,7 +128,6 @@ class Wallbox:
             firmware_version_safety=data.get("firmwareVersionSafety"),
             ip_address=data.get("ipAddress"),
             state=parse_state(raw_state),
-            raw_state=raw_state if isinstance(raw_state, str) else None,
             vehicle_plugged=data.get("vehiclePlugged"),
             session_active=data.get("sessionActive"),
             max_current_ma=data.get("maxCurrent"),
@@ -136,10 +138,11 @@ class Wallbox:
             authorization_enabled=data.get("authorizationEnabled"),
             error_code=None if error_code is None else str(error_code),
             # an empty meter record is none: no reading is 0
-            meter=Meter.from_api(meter) if meter else None,
+            meter=Meter.from_api(meter) if meter and isinstance(meter, dict) else None,
             x2_active=data.get("x2active"),
             x11_active=data.get("x11active"),
             x12_active=data.get("x12active"),
+            raw_state=raw_state if isinstance(raw_state, str) else None,
         )
 
 
