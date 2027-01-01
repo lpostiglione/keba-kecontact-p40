@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
-from keba_kecontact_p40 import LoadManagement, Wallbox, WallboxState
-from keba_kecontact_p40.models import parse_state
+from keba_kecontact_p40 import LoadManagement, Session, Wallbox, WallboxState
+from keba_kecontact_p40.models import model_name, network_macs, parse_state
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -67,3 +67,134 @@ def test_loadmanagement_from_api() -> None:
     lm = LoadManagement.from_api(_load("lmgmt.json"))
     assert lm.max_available_current_ma == 32000
     assert lm.min_default_current_ma == 6000
+
+
+def test_wallbox_with_an_empty_meter_has_no_readings() -> None:
+    wb = Wallbox.from_api({"serialNumber": "S1", "meter": {}})
+    assert wb.meter is None  # no reading is 0
+
+
+def test_wallbox_meter_without_lines() -> None:
+    wb = Wallbox.from_api({"serialNumber": "S1", "meter": {"lines": None}})
+    assert wb.meter is not None
+    assert wb.meter.lines == ()
+    assert wb.meter.energy_mwh is None
+
+
+def test_loadmanagement_reads_numbers_sent_as_text() -> None:
+    """A wallbox answers {"key": "max_available_current", "value": "16000"}."""
+    lm = LoadManagement.from_api(
+        {
+            "configs": [
+                {"key": "max_available_current", "value": "16000"},
+                {"key": "min_default_current", "value": "no number"},
+                {"key": "nominal_voltage", "value": 230},
+                "not a pair",
+            ]
+        }
+    )
+    assert lm.max_available_current_ma == 16000
+    assert lm.min_default_current_ma is None
+    assert lm.nominal_voltage_v == 230
+
+
+def test_session_from_api() -> None:
+    session = Session.from_api(
+        {
+            "id": 7,
+            "wallboxSerialNumber": "21900042",
+            "status": "CLOSED",
+            "startDate": 1798761600000,
+            "endDate": 1798765200000,
+            "duration": 3600000,
+            "startingMeterValue": 1000000,
+            "endingMeterValue": 12000000,
+            "energyConsumed": 11000000,
+            "tokenId": "04AB",
+            "terminationReason": "EV_DISCONNECTED",
+        }
+    )
+    assert session.id == 7
+    assert session.status == "CLOSED"
+    assert session.end_date_ms == 1798765200000
+    assert session.energy_consumed_mwh == 11000000
+    assert session.termination_reason == "EV_DISCONNECTED"
+    assert Session.from_api({}).id is None  # an open one has no end yet
+
+
+def test_network_macs() -> None:
+    answer = {
+        "data": [
+            {"name": "eth0", "macAddr": "00:60:B5:00:00:01"},
+            {"name": "lo", "macAddr": "00:00:00:00:00:00"},
+            {"name": "wlan0", "macAddr": "no address"},
+            {"name": "wlan1"},
+            "not an interface",
+        ]
+    }
+    assert network_macs(answer) == ("00:60:b5:00:00:01",)
+    assert network_macs(None) == ()
+    assert network_macs({"data": "none"}) == ()
+
+
+@pytest.mark.parametrize(
+    ("key", "name"),
+    [
+        # the keys and descriptions of KEBA's product overview
+        (
+            "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-BK00",
+            "KeContact P40 Black (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)",
+        ),
+        (
+            "KC-P40-16EU0-C6S1AE00-LS1R1100BL0-WH00",
+            "KeContact P40 White (11kW-3phase | cable 6m | BLE-WLAN | RFID)",
+        ),
+        (
+            "KC-P40-32EU0-C6S3AMP0-LS1R1111BL0-BK00",
+            "KeContact P40 Pro Black"
+            " (22kW-3phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MID)",
+        ),
+        (
+            "KC-P40-32EU0-C6S3ALP0-LS1R1101BL0-WH00",
+            "KeContact P40 Pro White"
+            " (22kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
+        ),
+        # 32 A without the PLC module is sold as a P40, 16 A with it too
+        (
+            "KC-P40-32EU0-C613AE00-LS1R1100BL0-BK00",
+            "KeContact P40 Black (7.4kW-1phase | cable 6m | BLE-WLAN | RFID)",
+        ),
+        (
+            "KC-P40-16EU0-C6S1AMP0-LS1R1101BL0-BK00",
+            "KeContact P40 Black"
+            " (11kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MID)",
+        ),
+        (
+            "KC-P40-16EU0-S0S1AE00-LS1R1100BL0-WH00",
+            "KeContact P40 White (11kW-3phase | socket | BLE-WLAN | RFID)",
+        ),
+        (
+            "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-WHCC",
+            "KeContact P40 White Dienstwagen"
+            " (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)",
+        ),
+        # a part the key does not give is left out
+        (
+            "KC-P40-16EU0-C6S1AM00-LS1R1101BL0-CL00",
+            "KeContact P40 (11kW-3phase | cable 6m | BLE-WLAN | RFID | MID)",
+        ),
+        ("KC-P40-16EU0-C6S1AM00", "KeContact P40 (11kW-3phase | cable 6m | MID)"),
+        ("KC-P40-16EU0-C", "KeContact P40 (cable)"),
+        ("KC-P40-16EU0-", "KeContact P40"),
+        # not a key of this family: as it is
+        ("KC-P40-16EU0", "KC-P40-16EU0"),
+        (
+            "KC-P30-16EU0-C6S1AM00-LS1R1101BL0-BK00",
+            "KC-P30-16EU0-C6S1AM00-LS1R1101BL0-BK00",
+        ),
+        ("KEBA P40", "KEBA P40"),
+        ("", ""),
+    ],
+)
+def test_model_name(key: str, name: str) -> None:
+    assert model_name(key) == name
