@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keba-kecontact-p40"
-version = "0.1.0"
+version = "0.2.0"
 description = "Async client library for the KEBA P40 / P40 Pro wallbox local REST API"
 readme = "README.md"
 license = "MIT"
