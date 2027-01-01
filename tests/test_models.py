@@ -87,6 +87,8 @@ def test_what_is_no_reading_is_left_out() -> None:
     assert wb.meter is not None
     assert [entry.phase for entry in wb.meter.lines] == ["L1"]
     assert Wallbox.from_api({"serialNumber": "S1", "meter": "broken"}).meter is None
+    wb = Wallbox.from_api({"serialNumber": "S1", "meter": {"lines": 3}})
+    assert wb.meter is not None and wb.meter.lines == ()
 
 
 def test_what_the_wallbox_leaves_out_is_unknown() -> None:
@@ -230,6 +232,38 @@ def test_network_macs() -> None:
         ("KC-P40-16EU0-C6S1AM00", "KeContact P40 (11kW-3phase | cable 6m | MID)"),
         ("KC-P40-16EU0-C", "KeContact P40 (cable)"),
         ("KC-P40-16EU0-", "KeContact P40"),
+        # as shops list them
+        (
+            "KC-P40-32EU0-C613AMP0-LS1R1111BL0-BK00",
+            "KeContact P40 Pro Black"
+            " (7.4kW-1phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MID)",
+        ),
+        (
+            "KC-P40-16EU0-S0S3AEP0-LS1R1101BL0-WH00",
+            "KeContact P40 White (11kW-3phase | socket | BLE-WLAN | RFID-15118)",
+        ),
+        (
+            "KC-P40-32EU0-S0S3ALP0-LS1R1111BL0-BK00",
+            "KeContact P40 Pro Black"
+            " (22kW-3phase | socket | BLE-WLAN-LTE | RFID-15118 | MessEV)",
+        ),
+        # the company car edition: three phases without switching, no touch button
+        (
+            "KC-P40-16EU0-C631ALP0-LS1R11010L0-WHCC",
+            "KeContact P40 White Dienstwagen"
+            " (11kW-3phase | cable 6m | BLE-WLAN | RFID-15118 | MessEV)",
+        ),
+        # the key of KEBA's Modbus guide: a colour code the overviews do not name
+        (
+            "KC-P40-32EU0-C633ALP0-LS1R1111BL0-CL00",
+            "KeContact P40 Pro"
+            " (22kW-3phase | cable 6m | BLE-WLAN-LTE | RFID-15118 | MessEV)",
+        ),
+        # cut short, or with values KEBA's table does not name: what is there is read
+        ("KC-P40-32EU0-R0", "KeContact P40 (socket)"),
+        ("KC-P40-16EU0-N0S1", "KeContact P40 (11kW-3phase | cable)"),  # none attached
+        ("KC-P40-20EU0-X9X3AXP0-0000000-ZZ", "KeContact P40"),
+        ("KC-P30-16EU0-C6", "KC-P30-16EU0-C6"),
         # not a key of this family: as it is
         ("KC-P40-16EU0", "KC-P40-16EU0"),
         (

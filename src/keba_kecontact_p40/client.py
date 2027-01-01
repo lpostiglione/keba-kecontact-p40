@@ -116,6 +116,7 @@ class KebaP40Client:
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._token_lock = asyncio.Lock()
+        self._logins = 0  # counts login() and logout(): whose tokens these are
         self._serial: str | None = None  # as /serialnumber reported it
 
     @property
@@ -188,6 +189,7 @@ class KebaP40Client:
 
         For a command, a client error is the wallbox's no to it (400, 404, 409).
         """
+        logins = self._logins
         if not self._access_token:
             await self._renew_token(None)
         token = self._access_token
@@ -197,6 +199,11 @@ class KebaP40Client:
         if status == 401:
             # Normal: the access token lives 15 minutes
             await self._renew_token(token)
+            if self._logins != logins or not self._access_token:
+                # Not sent again without a login, or as whoever logged in meanwhile
+                raise KebaP40Error(
+                    f"{method} {path}: logged out while it was under way"
+                )
             status, data = await self._fetch(
                 method, path, json=json, params=params, token=self._access_token
             )
@@ -268,6 +275,15 @@ class KebaP40Client:
         (it cannot be reached, its rate limit answers 503) is no verdict on the password
         and raises KebaP40ConnectionError or KebaP40Error; a token in use stays in use.
         """
+        # One at a time with a renewal and a logout: neither may mix its tokens in
+        async with self._token_lock:
+            await self._login(password, username)
+            self._logins += 1
+
+    async def _login(
+        self, password: str | None = None, username: str | None = None
+    ) -> None:
+        """Log in. The caller holds the token lock."""
         username = self._username if username is None else username
         password = self._password if password is None else password
         if password is None:
@@ -300,6 +316,7 @@ class KebaP40Client:
         async with self._token_lock:
             access, refresh = self._access_token, self._refresh_token
             self._access_token = self._refresh_token = None
+            self._logins += 1
             if not access or not refresh:
                 return
             body = {"refreshToken": refresh}
@@ -340,13 +357,13 @@ class KebaP40Client:
             if self._access_token != stale:
                 return  # another request renewed it while this one waited
             if not self._refresh_token:
-                await self.login()
+                await self._login()
                 return
             status, data = await self._fetch(
                 "POST", "/v2/jwt/refresh", token=self._refresh_token
             )
             if status in (401, 422):
-                await self.login()
+                await self._login()
                 return
             token = data.get("accessToken") if isinstance(data, dict) else None
             if status != 200 or not isinstance(token, str) or not token:
@@ -408,12 +425,23 @@ class KebaP40Client:
     async def get_wallboxes(self) -> list[Wallbox]:
         """Return all wallboxes the host lists: itself, and those it manages."""
         data = await self._request("GET", "/v2/wallboxes")
-        # A dict with the list under "wallboxes", or the list itself
-        listed = data.get("wallboxes", []) if isinstance(data, dict) else data
-        # All of it or nothing: a list read in part could make one wallbox look alone
-        if not isinstance(listed, list) or not all(isinstance(w, dict) for w in listed):
-            raise KebaP40Error("Expected a list of wallboxes from /v2/wallboxes")
-        return [Wallbox.from_api(item) for item in listed]
+        return [Wallbox.from_api(item) for item in self._listed(data, "wallboxes")]
+
+    @staticmethod
+    def _listed(data: Any, key: str) -> list[dict[str, Any]]:
+        """The list in an answer: under `key`, or the answer itself.
+
+        An empty list may be left out ({}). Any other object without the key is an
+        error the wallbox reports, and a list is read whole or not at all: read in
+        part, one wallbox of several could look like the only one.
+        """
+        if isinstance(data, dict):
+            data = data.get(key, None if data else [])
+        if not isinstance(data, list) or not all(
+            isinstance(item, dict) for item in data
+        ):
+            raise KebaP40Error(f"Expected a list of {key}")
+        return data
 
     async def get_own_wallbox(self) -> Wallbox | None:
         """The host's own wallbox from its list, never a guess: commands go to it.
@@ -487,12 +515,8 @@ class KebaP40Client:
         if serial:
             params["filters"] = f"SOCKET_SERIAL_NUMBER={serial}"
         data = await self._request("GET", "/v2/sessions", params=params)
-        # A dict with the list under "sessions", or the list itself
-        listed = data.get("sessions", []) if isinstance(data, dict) else data
         # An answer that cannot be read is not "no sessions"
-        if not isinstance(listed, list) or not all(isinstance(s, dict) for s in listed):
-            raise KebaP40Error("Expected a list of sessions from /v2/sessions")
-        return [Session.from_api(item) for item in listed]
+        return [Session.from_api(item) for item in self._listed(data, "sessions")]
 
     async def package_version(self) -> str | None:
         """The installed software package, e.g. "1.5.4"; None when it names none.

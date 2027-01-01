@@ -68,6 +68,7 @@ class Meter:
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Meter:
+        lines = data.get("lines")
         return cls(
             energy_mwh=data.get("meterValue"),
             power_mw=data.get("totalActivePower"),
@@ -77,7 +78,7 @@ class Meter:
             temperature_centi_c=data.get("temperature"),
             lines=tuple(
                 MeterLine.from_api(line)
-                for line in data.get("lines") or []
+                for line in (lines if isinstance(lines, list) else [])
                 if isinstance(line, dict)
             ),
         )

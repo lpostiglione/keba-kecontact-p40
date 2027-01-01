@@ -270,6 +270,65 @@ async def test_logout_after_the_session_was_closed() -> None:
     assert not client.logged_in
 
 
+async def test_a_login_waits_for_a_renewal_under_way(
+    session: aiohttp.ClientSession,
+) -> None:
+    """Else the renewal's token would be used with the new login's refresh token."""
+    refreshing = asyncio.Event()
+
+    async def refresh_later(url: URL, **kwargs: Any) -> None:
+        refreshing.set()
+        await asyncio.sleep(0.01)
+
+    url = f"{BASE}/v2/wallboxes"
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.get(url, status=401)
+        mock.post(REFRESH, payload={"accessToken": "t2"}, callback=refresh_later)
+        mock.post(LOGIN, payload={"accessToken": "other", "refreshToken": "r-other"})
+        mock.get(url, payload=[])
+        reading = asyncio.create_task(client.get_wallboxes())
+        await refreshing.wait()
+        await client.login("pw2", username="other")
+        # what was under way went on as the first user, with the token renewed for it
+        assert await reading == []
+        assert _sent(mock, "GET", url)[1].kwargs["headers"] == {
+            "Authorization": "Bearer t2"
+        }
+        # and both of the tokens left are the new login's
+        assert (client._access_token, client._refresh_token) == ("other", "r-other")
+
+
+@pytest.mark.parametrize("meanwhile", ["logout", "login"])
+async def test_a_request_under_way_is_not_sent_again_as_someone_else(
+    session: aiohttp.ClientSession, meanwhile: str
+) -> None:
+    """Not without a login after a logout, and not as who logged in meanwhile."""
+    answering = asyncio.Event()
+
+    async def answer_later(url: URL, **kwargs: Any) -> None:
+        answering.set()
+        await asyncio.sleep(0.01)
+
+    url = f"{BASE}/v2/wallboxes/S1/stop-charging"
+    with aioresponses() as mock:
+        client = await _logged_in(session, mock)
+        mock.post(url, status=401, callback=answer_later)
+        mock.post(f"{BASE}/v2/jwt/logout", payload=ACCEPTED)
+        mock.post(LOGIN, payload={"accessToken": "other", "refreshToken": "r-other"})
+        mock.post(url, payload={"serialNumber": "S1"})
+        stopping = asyncio.create_task(client.stop_charging("S1"))
+        await answering.wait()
+        if meanwhile == "logout":
+            await client.logout()
+        else:
+            await client.login("pw2", username="other")
+        with pytest.raises(KebaP40Error, match="logged out"):
+            await stopping
+        assert len(_sent(mock, "POST", url)) == 1
+        assert not _sent(mock, "POST", REFRESH)
+
+
 async def test_a_renewal_under_way_does_not_undo_the_logout(
     session: aiohttp.ClientSession,
 ) -> None:
@@ -521,6 +580,11 @@ async def test_get_wallboxes_needs_a_list(session: aiohttp.ClientSession) -> Non
     with aioresponses() as mock:
         client = await _logged_in(session, mock)
         mock.get(f"{BASE}/v2/wallboxes", payload={"wallboxes": "busy"})
+        mock.get(f"{BASE}/v2/wallboxes", payload={"error": "busy"})
+        with pytest.raises(
+            KebaP40Error
+        ):  # an error the wallbox reports is no empty list
+            await client.get_wallboxes()
         # read in part, the one left could look like the only one
         mock.get(f"{BASE}/v2/wallboxes", payload=[None, {"serialNumber": "S1"}])
         mock.get(f"{BASE}/v2/wallboxes", payload={})
@@ -681,9 +745,10 @@ async def test_get_sessions(session: aiohttp.ClientSession) -> None:
         mock.get(every, payload={"sessions": "none"})
         mock.get(every, payload=[{"id": 7}, None])
         mock.get(every, payload="busy")
+        mock.get(every, payload={"acceptStatus": "FAILED"})
         sessions = await client.get_sessions("S1", limit=5)
         assert await client.get_sessions() == []
-        for _ in range(3):  # an answer that cannot be read is not "no sessions"
+        for _ in range(4):  # an answer that cannot be read is not "no sessions"
             with pytest.raises(KebaP40Error):
                 await client.get_sessions()
     assert [(s.id, s.status, s.token_id) for s in sessions] == [(7, "CLOSED", "04AB")]
